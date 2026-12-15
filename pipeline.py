@@ -67,7 +67,7 @@ async def process_links():
         if "STOP.ALL.TORRENTS" in ks:
             print("🛑 Global kill switch active.")
             return False
-            
+
         direct_links = []
         for i, link in enumerate(ks.splitlines()):
             link = link.strip()
@@ -98,7 +98,7 @@ async def process_links():
                     else:
                         direct_links.append(link)
                         print(f"🔗 Queued direct HTTP download: {link}")
-                        
+
         if direct_links:
             with open('direct_links.txt', 'w') as f:
                 f.write('\n'.join(direct_links))
@@ -134,7 +134,6 @@ def get_best_trackers():
 
 async def download_target(target, sem, live_trackers, qbt_session, abs_downloads_dir):
     async with sem:
-        # Direct HTTP Download
         if target.startswith('http') and not target.endswith('.torrent'):
             print(f"📥 Starting direct HTTP download: {target[:80]}", flush=True)
             try:
@@ -142,12 +141,12 @@ async def download_target(target, sem, live_trackers, qbt_session, abs_downloads
                 fname = os.path.basename(parsed.path) or f"download_{time.time()}"
                 dest = os.path.join("downloads", fname)
                 start_time = time.time()
-                
+
                 with requests.get(target, stream=True, timeout=15) as r:
                     r.raise_for_status()
                     total_bytes = int(r.headers.get('content-length', 0))
                     dl_bytes = 0
-                    
+
                     with open(dest, 'wb') as f:
                         for chunk in r.iter_content(chunk_size=8192):
                             if chunk:
@@ -157,7 +156,7 @@ async def download_target(target, sem, live_trackers, qbt_session, abs_downloads
                                 speed = dl_bytes / elapsed if elapsed > 0 else 0
                                 eta_sec = (total_bytes - dl_bytes) / speed if speed > 0 and total_bytes > 0 else -1
                                 progress = (dl_bytes / total_bytes) * 100 if total_bytes > 0 else 0
-                                
+
                                 if int(elapsed) % 15 == 0 and elapsed > 1:
                                     print(f"📊 HTTP [{fname[:20]}]: {progress:.2f}% | Rate: {speed/1024:.1f} KiB/s | ETA: {format_eta(eta_sec)}", flush=True)
 
@@ -167,7 +166,6 @@ async def download_target(target, sem, live_trackers, qbt_session, abs_downloads
                 print(f"❌ HTTP download failed: {e}")
                 return None
 
-        # Torrent / Magnet download via qBittorrent-nox
         print(f"📥 Submitting to qBittorrent: {target[:80]}", flush=True)
         add_data = {'savepath': abs_downloads_dir}
         files = None
@@ -196,7 +194,6 @@ async def download_target(target, sem, live_trackers, qbt_session, abs_downloads
 
         await asyncio.sleep(2)
 
-        # Retrieve hash if not parsed from magnet
         if not torrent_hash:
             try:
                 info_res = qbt_session.get(f"{QBT_URL}/api/v2/torrents/info", timeout=10)
@@ -208,7 +205,6 @@ async def download_target(target, sem, live_trackers, qbt_session, abs_downloads
             except Exception as e:
                 print(f"⚠️ Error locating torrent hash: {e}", flush=True)
 
-        # Inject trackers
         if live_trackers and torrent_hash:
             try:
                 qbt_session.post(f"{QBT_URL}/api/v2/torrents/addTrackers", data={'hash': torrent_hash, 'urls': '\n'.join(live_trackers)})
@@ -220,8 +216,8 @@ async def download_target(target, sem, live_trackers, qbt_session, abs_downloads
         while True:
             try:
                 info_res = qbt_session.get(
-                    f"{QBT_URL}/api/v2/torrents/info", 
-                    params={'hashes': torrent_hash} if torrent_hash else None, 
+                    f"{QBT_URL}/api/v2/torrents/info",
+                    params={'hashes': torrent_hash} if torrent_hash else None,
                     timeout=10
                 )
                 if info_res.status_code == 200:
@@ -230,7 +226,7 @@ async def download_target(target, sem, live_trackers, qbt_session, abs_downloads
                         t = torrents[0]
                         state = t.get('state', 'unknown')
                         progress = t.get('progress', 0) * 100
-                        dlspeed = t.get('dlspeed', 0) / 1024  # KiB/s
+                        dlspeed = t.get('dlspeed', 0) / 1024
                         eta = t.get('eta', 8640000)
                         name = t.get('name', 'Downloading...')
                         seeds = t.get('num_seeds', 0)
@@ -255,7 +251,7 @@ async def run_downloads():
     print("🚀 Starting concurrent qBittorrent downloads with live ETA tracking...")
     ensure_qbittorrent()
     qbt_session = get_qbt_session()
-    
+
     targets = natsorted(glob.glob("torrents/*.torrent"))
     if os.path.exists("direct_links.txt"):
         with open("direct_links.txt", "r") as f:
@@ -267,10 +263,10 @@ async def run_downloads():
     live_trackers = get_best_trackers()
     abs_downloads_dir = os.path.abspath("downloads")
     sem = asyncio.Semaphore(16)
-    
+
     results = await asyncio.gather(*(download_target(t, sem, live_trackers, qbt_session, abs_downloads_dir) for t in targets))
     finished = [r for r in results if r]
-    
+
     print("\n====================")
     print("🎉 FINISHED DOWNLOADS:")
     print("====================")
@@ -280,81 +276,108 @@ async def run_downloads():
     return finished
 
 def run_zipping():
-    print("📦 Running Independent Auto-Zipping & Part Splitting...")
-    folder = "downloads"
+    print("📦 Running Smart Zipping & Splitting...")
+    folder = os.environ.get("FOLDER_PATH", "downloads")
     if not os.path.exists(folder):
         print("⚠️ Downloads folder missing. Skipping zipping.")
         return
 
-    abs_folder = os.path.abspath(folder)
     video_ext = ('.mp4', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.webm', '.m4v')
-    sub_ext = ('.srt', '.ass', '.vtt', '.sub')
-    max_bytes = 5900 * 1024 * 1024  # ~5.9 GB split limit
+    media_ext = video_ext + ('.srt', '.ass', '.vtt', '.sub')
+    max_bytes = 10000 * 1024 * 1024
 
-    items = natsorted(os.listdir(abs_folder))
-    processed_files = set()
+    def get_dir_size(p):
+        return sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fn in os.walk(p) for f in fn)
 
-    for item in items:
-        item_path = os.path.join(abs_folder, item)
-        if not os.path.exists(item_path) or item in processed_files:
+    def create_7z_group(group_name, file_paths, base_dir, max_bytes_limit):
+        group_dir = os.path.join(base_dir, group_name)
+        os.makedirs(group_dir, exist_ok=True)
+
+        files_to_move = list(file_paths)
+        for p in file_paths:
+            base_stem = os.path.splitext(p)[0]
+            for sub_ext in ('.srt', '.ass', '.vtt', '.sub'):
+                sub_file = base_stem + sub_ext
+                if os.path.exists(sub_file) and sub_file not in files_to_move:
+                    files_to_move.append(sub_file)
+
+        for p in files_to_move:
+            dst = os.path.join(group_dir, os.path.basename(p))
+            if p != dst and not os.path.exists(dst):
+                shutil.move(p, dst)
+
+        folder_size = get_dir_size(group_dir)
+        zip_name = f"{group_name}.zip"
+        orig = os.getcwd()
+        os.chdir(base_dir)
+        cmd = ["7z", "a", "-mx0", "-mmt=on", zip_name, group_name]
+        if folder_size > max_bytes_limit:
+            cmd.insert(2, "-v5900m")
+        print(f"📦 Zipping group: {zip_name} ({len(files_to_move)} file(s))", flush=True)
+        subprocess.run(cmd, check=True)
+        os.chdir(orig)
+        shutil.rmtree(group_dir)
+
+    for item in natsorted(os.listdir(folder)):
+        item_path = os.path.join(folder, item)
+        if os.path.isdir(item_path):
+            vids = natsorted([
+                os.path.join(r, f) for r, _, files in os.walk(item_path)
+                for f in files if f.lower().endswith(video_ext)
+            ])
+            if len(vids) > 3:
+                print(f"📦 Zipping folder: {item}", flush=True)
+                folder_size = get_dir_size(item_path)
+                orig = os.getcwd()
+                os.chdir(folder)
+                zip_name = f"{item}.zip"
+                cmd = ["7z", "a", "-mx0", "-mmt=on", zip_name, item]
+                if folder_size > max_bytes:
+                    cmd.insert(2, "-v5900m")
+                subprocess.run(cmd, check=True)
+                os.chdir(orig)
+                shutil.rmtree(item_path)
+
+    all_videos = []
+    for r, _, files in os.walk(folder):
+        for f in files:
+            if f.lower().endswith(video_ext):
+                all_videos.append(os.path.join(r, f))
+
+    all_videos = natsorted(all_videos)
+
+    series_regex = re.compile(r'(?i)(?:^(.*?)[.\s_-]+)?S(\d{1,2})(?:[EX\-]|\b)')
+    series_groups = defaultdict(list)
+
+    for vid_path in all_videos:
+        vid_name = os.path.basename(vid_path)
+        parent_name = os.path.basename(os.path.dirname(vid_path))
+        match = series_regex.search(vid_name) or series_regex.search(parent_name)
+
+        if match:
+            raw_title = match.group(1) or "Season"
+            s_num = match.group(2)
+            clean_title = re.sub(r"['’]", "", raw_title)
+            clean_title = re.sub(r"[\W_]+", " ", clean_title).strip().lower()
+            group_key = f"{clean_title}_S{s_num}"
+            series_groups[group_key].append(vid_path)
+
+    for group_key in natsorted(series_groups.keys()):
+        vids = natsorted(series_groups[group_key])
+        if len(vids) > 3:
+            first_stem = os.path.splitext(os.path.basename(vids[0]))[0]
+            create_7z_group(first_stem, vids, folder, max_bytes)
+
+    for r, dirs, files in os.walk(folder, topdown=False):
+        if r == folder:
             continue
-
-        # Ignore already zipped files
-        if item.endswith('.zip') or re.search(r'_part_\d+\.zip$', item):
-            continue
-
-        orig_dir = os.getcwd()
-        os.chdir(abs_folder)
-
-        try:
-            base_name = os.path.splitext(item)[0] if os.path.isfile(item_path) else item
-            zip_filename = f"{base_name}.zip"
-
-            # Check if directory or file
-            targets_to_zip = [item]
-            
-            # If it's a video file, group it with matching subtitles
-            if os.path.isfile(item_path) and item.lower().endswith(video_ext):
-                for s_ext in sub_ext:
-                    sub_file = base_name + s_ext
-                    if os.path.exists(sub_file) and sub_file not in targets_to_zip:
-                        targets_to_zip.append(sub_file)
-
-            # Calculate total size of the independent group
-            total_size = sum(os.path.getsize(f) for f in targets_to_zip if os.path.isfile(f)) if os.path.isfile(item_path) else \
-                         sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fn in os.walk(item) for f in fn)
-
-            cmd = ["7z", "a", "-mx0", "-mmt=on"]
-            if total_size > max_bytes:
-                cmd.append("-v5900m")
-            
-            cmd.append(zip_filename)
-            cmd.extend(targets_to_zip)
-
-            print(f"📦 Zipping independently: {zip_filename} ({len(targets_to_zip)} item(s))", flush=True)
-            subprocess.run(cmd, check=True)
-
-            # Check for 7z split outputs (.zip.001, .zip.002, ...) and rename to _part_*
-            split_parts = natsorted(glob.glob(f"{zip_filename}.*"))
-            if split_parts:
-                print(f"✂️ Renaming split volumes with '_part_*' format for {base_name}...", flush=True)
-                for idx, part_file in enumerate(split_parts, start=1):
-                    new_part_name = f"{base_name}_part_{idx}.zip"
-                    shutil.move(part_file, new_part_name)
-                    print(f"  └─ Renamed {part_file} -> {new_part_name}", flush=True)
-
-            # Remove originals post-zipping
-            for target in targets_to_zip:
-                if os.path.isdir(target):
-                    shutil.rmtree(target)
-                elif os.path.exists(target):
-                    os.remove(target)
-                processed_files.add(target)
-
-        except Exception as e:
-            print(f"❌ Error zipping {item}: {e}", flush=True)
-        finally:
-            os.chdir(orig_dir)
+        for f in natsorted(files):
+            if f.lower().endswith(media_ext):
+                src = os.path.join(r, f)
+                dst = os.path.join(folder, f)
+                if not os.path.exists(dst):
+                    shutil.move(src, dst)
+        shutil.rmtree(r, ignore_errors=True)
 
 def upload_file(path, server):
     name = os.path.basename(path)
