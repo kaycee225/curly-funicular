@@ -1,19 +1,163 @@
-name: Download Torrent and Upload to Filemirage
+name: Download Links, Unzip & Upload to FileMirage
 
 on:
-  workflow_dispatch: {}
-  push:
-    branches:
-      - main
+  workflow_dispatch:
 
 jobs:
-  download_zip_upload:
-    name: Download, Zip and Upload Files
+  download_extract_upload:
     type: custom
+    environment: production
+    env:
+      TXT_URL: "https://fhpsbwpqtteuchtgyqlj.supabase.co/functions/v1/page-download/56f6cdfd-dc96-4cff-95e0-d217ba95cf0d"
+      FILEMIRAGE_API_TOKEN: "EQ2H-1YVE-YXJU-VEI3"
+      UPLOAD_DIR: "work/extracted"
+      MAX_WORKERS: "4"
     steps:
-      - uses: eas/checkout
-      - run: echo "📦 Installing system dependencies (7-zip, libtorrent, Python3)..."
-      - run: sudo apt update -qq && sudo apt install -y -qq p7zip-full python3-libtorrent python3 python3-requests python3-pip curl
-      - run: pip3 install --no-cache-dir magnet2torrent requests natsort
-      - run: sudo apt install qbittorrent-nox -y
-      - run: python3 pipeline.py
+      - name: Install tools and Python dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends curl unzip p7zip-full python3-pip
+          python3 -m pip install --break-system-packages requests natsort
+
+      - name: Fetch TXT, download links, and extract archives
+        run: |
+          set -euo pipefail
+
+          WORK_DIR="$(pwd)/work"
+          DL_DIR="${WORK_DIR}/downloads"
+          EXTRACT_DIR="$(pwd)/${UPLOAD_DIR}"
+          TXT_FILE="${WORK_DIR}/links.txt"
+
+          mkdir -p "$DL_DIR" "$EXTRACT_DIR"
+
+          echo "=== 1. Fetching links list from: $TXT_URL ==="
+          curl -fSL "$TXT_URL" -o "$TXT_FILE"
+
+          echo "=== 2. Downloading links ==="
+          while IFS= read -r url || [[ -n "$url" ]]; do
+            url="$(echo "$url" | tr -d '\r' | xargs)"
+            [[ -z "$url" || "$url" == \#* ]] && continue
+
+            echo "--> Downloading: $url"
+            (
+              cd "$DL_DIR"
+              curl -fSLJO --progress-bar "$url" || wget --content-disposition "$url"
+            )
+          done < "$TXT_FILE"
+
+          echo "=== 3. Extracting archives ==="
+          shopt -s nullglob
+          for file in "$DL_DIR"/*; do
+            [[ -f "$file" ]] || continue
+            filename="$(basename "$file")"
+
+            case "$file" in
+              *.zip)
+                echo "--> Unzipping: $filename"
+                unzip -o "$file" -d "$EXTRACT_DIR"
+                ;;
+              *.tar.gz|*.tgz|*.tar.xz|*.tar.bz2|*.tar)
+                echo "--> Extracting tar: $filename"
+                tar -xf "$file" -C "$EXTRACT_DIR"
+                ;;
+              *.7z)
+                echo "--> Extracting 7z: $filename"
+                7z x -y "$file" -o"$EXTRACT_DIR"
+                ;;
+              *)
+                echo "--> Non-archive file, moving directly: $filename"
+                mv "$file" "$EXTRACT_DIR/"
+                ;;
+            esac
+          done
+          shopt -u nullglob
+
+      - name: Upload extracted files to FileMirage
+        run: |
+          /usr/bin/python3 -u - << 'EOF'
+          import os
+          import re
+          from concurrent.futures import ThreadPoolExecutor
+          from natsort import natsorted
+          import requests
+
+          FILEMIRAGE_API_TOKEN = os.getenv("FILEMIRAGE_API_TOKEN", "EQ2H-1YVE-YXJU-VEI3")
+          FOLDER_PATH = os.getenv("UPLOAD_DIR", "work/extracted")
+          MAX_WORKERS = int(os.getenv("MAX_WORKERS", "4"))
+
+
+          def get_upload_server() -> str:
+              res = requests.get("https://filemirage.com/api/servers", timeout=10)
+              res.raise_for_status()
+              data = res.json()
+              return data["data"]["server"]
+
+
+          def sanitize_filename(file_path: str) -> str:
+              directory = os.path.dirname(file_path)
+              filename = os.path.basename(file_path)
+              clean_filename = re.sub(r"[,;]", "_", filename)
+              if clean_filename != filename:
+                  new_path = os.path.join(directory, clean_filename)
+                  os.rename(file_path, new_path)
+                  return new_path
+              return file_path
+
+
+          def upload_single_file(file_path: str, server: str) -> None:
+              file_path = sanitize_filename(file_path)
+              filename = os.path.basename(file_path)
+              file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
+
+              print(f"⬆️ [START] Uploading: {filename} ({file_size_mb:.2f} MB)", flush=True)
+
+              headers = {
+                  "Authorization": f"Bearer {FILEMIRAGE_API_TOKEN}",
+              }
+              url = f"{server.rstrip('/')}/upload.php"
+
+              try:
+                  with open(file_path, "rb") as f:
+                      files = {"file": (filename, f)}
+                      resp = requests.post(url, headers=headers, files=files, timeout=3600)
+                      resp.raise_for_status()
+                  print(f"✅ Finished uploading {filename}: {resp.text.strip()}", flush=True)
+              except requests.RequestException as e:
+                  print(f"❌ Upload Error uploading {filename}: {e}", flush=True)
+
+
+          def main() -> None:
+              try:
+                  server = get_upload_server()
+              except Exception as e:
+                  print(f"❌ Failed to fetch FileMirage server: {e}", flush=True)
+                  raise SystemExit(1)
+
+              if not os.path.exists(FOLDER_PATH):
+                  print(f"ℹ️ Directory not found: {FOLDER_PATH}", flush=True)
+                  return
+
+              upload_queue = []
+              for root, _, files in os.walk(FOLDER_PATH):
+                  for filename in files:
+                      if any(ext in filename for ext in [".!qB", ".part", ".aria2"]):
+                          continue
+                      upload_queue.append(os.path.join(root, filename))
+
+              upload_queue = natsorted(upload_queue)
+
+              if not upload_queue:
+                  print("ℹ️ No files available to upload.", flush=True)
+                  return
+
+              print(f"🚀 Launching {MAX_WORKERS} parallel upload workers for {len(upload_queue)} files...", flush=True)
+              with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+                  futures = [executor.submit(upload_single_file, path, server) for path in upload_queue]
+                  for future in futures:
+                      future.result()
+
+
+          if __name__ == "__main__":
+              main()
+          EOF
