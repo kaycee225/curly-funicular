@@ -1,8 +1,5 @@
 name: Download Links, Unzip & Upload to FileMirage
 
-on:
-  workflow_dispatch:
-
 jobs:
   download_extract_upload:
     type: custom
